@@ -1,5 +1,5 @@
 name: Eufy Mega Security (experimental build)
-version: "0.1.275.1"
+version: "0.1.275.2"
 slug: eufy_event_gateway_e10x
 description: Experimental build of eufy-mega-security with an optional E10 call-rollover option (off by default)
 url: https://github.com/mcpannett/ha-addons-local
@@ -58,6 +58,8 @@ options:
   experimental_e10_no_relay: false
   experimental_e10_route_log: true
   experimental_e10_lan_probe: false
+  experimental_e10_data_channel: false
+  experimental_e10_live_quality: -1
 schema:
   username: str
   password: password
@@ -99,3 +101,5 @@ schema:
   experimental_e10_local_stream_key: password?
   experimental_e10_lan_probe: bool?
   experimental_e10_lan_ip: str?
+  experimental_e10_data_channel: bool?
+  experimental_e10_live_quality: int(-1,4)?

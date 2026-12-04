@@ -26,6 +26,7 @@ import { e10IceServers, e10RouteLine, e10RouteSummary, type E10CandidateLike } f
 import { VideoParameterSetCache } from "./live-stream-manager.js";
 import { markSourceTime } from "./media-source-clock.js";
 import { installE10RelayLifetime } from "./e10-relay-lifetime.js";
+import { E10DataProbe } from "./e10-data-channel.js";
 import { installNvrIceTiming } from "./nvr-ice-timing.js";
 import { installNvrIceGathering } from "./nvr-ice-gathering.js";
 import { NvrPowerError, type NvrCameraPower } from "../provider/nvr-power-trial.js";
@@ -184,6 +185,15 @@ export interface NvrRtcOptions {
   readonly e10NoRelay?: boolean;
   /** LOCAL EXPERIMENT (e10x7): value-free route line once the E10 peer connects (path, candidate types, lan). */
   readonly onE10Route?: (line: string) => void;
+  /**
+   * LOCAL EXPERIMENT (E10 quality): accept the E10's bundled SCTP section and log value-free
+   * channel and message shapes. Channel trouble is logged only; it never fails the video call.
+   */
+  readonly e10DataChannel?: boolean;
+  /** LOCAL EXPERIMENT (E10 quality): with e10DataChannel, send one live-quality request (0-4) after first video. */
+  readonly e10LiveQuality?: number | null;
+  /** LOCAL EXPERIMENT (E10 quality): value-free data-channel lines. */
+  readonly onE10Data?: (line: string) => void;
 
   /**
    * Total owned lifetime, including signalling and media. Omission keeps the
@@ -374,6 +384,13 @@ export class NvrRtcSession {
   #e10FollowupTimers: NodeJS.Timeout[] = [];
   #e10RawBytes = 0;
   #e10NeedRandomAccess = true;
+
+  /** LOCAL EXPERIMENT (E10 quality): present only when opted in and the offer bundles SCTP. */
+  #e10Data: E10DataProbe | null = null;
+
+  #e10DataLog(line: string): void {
+    try { this.options.onE10Data?.(line); } catch { /* diagnostics only */ }
+  }
   readonly #e10Assembler = new DoorbellH264Assembler(() => {
     this.#e10NeedRandomAccess = true; this.stats.videoSequenceRecoveries++;
   });
@@ -1031,6 +1048,7 @@ export class NvrRtcSession {
     }
     if (this.#closing) return this.#closing;
     this.#livePending?.reject(new NvrLiveControlError("outcome_unknown", "dispatch"));
+    this.#e10Data?.stop(); this.#e10Data = null;
     this.#retired = true;
     if (this.#modeObserved) {
       this.#modeObserved = false;
@@ -1306,7 +1324,17 @@ export class NvrRtcSession {
       if (!this.#accepted || this.#peer) throw new NvrTrialError("negotiation", "offer_order");
       let offer: ReturnType<typeof nvrOffer>;
       if (this.options.e10RtpTrial) {
-        try { offer = this.#e10Offer = doorbellRtcOffer(data.value); }
+        try {
+          offer = this.#e10Offer = doorbellRtcOffer(data.value, this.options.e10DataChannel === true);
+          if (this.options.e10DataChannel === true) {
+            const sctp = this.#e10Offer.media.some(section => section.line.startsWith("m=application "));
+            this.#e10DataLog(`event=offer sections=${this.#e10Offer.media.map(section => section.line.split(" ")[0]!.slice(2)).join(",")} sctp_offered=${sctp} sctp_kept=${this.#e10Offer.applicationMid !== undefined}`);
+            if (this.#e10Offer.applicationMid !== undefined) {
+              this.#e10Data = new E10DataProbe({ administrator: this.options.administrator, quality: this.options.e10LiveQuality ?? null,
+                log: line => this.#e10DataLog(line) });
+            }
+          }
+        }
         catch {
           throw refineE10OfferFailure(new NvrTrialError("negotiation", "offer_media_tracks"), data.value, this.options);
         }
@@ -1342,7 +1370,8 @@ export class NvrRtcSession {
         if (this.#answerSent) this.#flushLocal();
       });
       peer.onDataChannel.subscribe(channel => {
-        if (this.#e10Offer) { channel.close(); this.#fail("channel"); }
+        if (this.#e10Offer && this.#e10Data) this.#e10Data.attach(channel, "remote");
+        else if (this.#e10Offer) { channel.close(); this.#fail("channel"); }
         else this.#attach(channel);
       });
       if (this.#e10Offer) this.#receiveE10Video(peer, this.#e10Offer);
@@ -1412,6 +1441,7 @@ export class NvrRtcSession {
             output = this.#cache.startup;
             this.#e10NeedRandomAccess = false; this.#bootstrapped = true; this.#codec = "h264";
             this.#markTiming("firstVideo");
+            this.#e10Data?.firstVideo(() => this.#retired || !this.#peer ? null : this.#peer.createDataChannel("WebrtcDataChannel"));
           }
           if (!this.output.write(output)) throw new NvrTrialError("video");
           this.#startVideoObserved = true;

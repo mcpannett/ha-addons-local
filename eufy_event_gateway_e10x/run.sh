@@ -57,6 +57,9 @@ export EUFY_GATEWAY_E10_LOCAL_STREAM_KEY="$(jq -r '.experimental_e10_local_strea
 # LOCAL EXPERIMENT e10x7: read-only LAN lookup probe (default false) and optional E10 LAN IP for it.
 export EUFY_GATEWAY_EXPERIMENTAL_E10_LAN_PROBE="$(jq -r 'if .experimental_e10_lan_probe == true then "true" else "false" end' "$options")"
 export EUFY_GATEWAY_EXPERIMENTAL_E10_LAN_IP="$(jq -r '.experimental_e10_lan_ip // ""' "$options")"
+# LOCAL EXPERIMENT (E10 quality): accept the E10 data channel (default false) and an optional one-shot live quality 0-4 (default -1, none).
+export EUFY_GATEWAY_EXPERIMENTAL_E10_DATA_CHANNEL="$(jq -r 'if .experimental_e10_data_channel == true then "true" else "false" end' "$options")"
+export EUFY_GATEWAY_EXPERIMENTAL_E10_LIVE_QUALITY="$(jq -r '.experimental_e10_live_quality // -1' "$options")"
 if [ ! -s "$token_file" ]; then
   umask 077
   token_tmp="${token_file}.tmp"

@@ -41,10 +41,13 @@ export interface DoorbellRtcOffer {
 
   /** Original media order, used to put rejected sections back into the wire answer. */
   readonly media: readonly { readonly line: string; readonly mid: string }[];
+
+  /** LOCAL EXPERIMENT (E10 data channel): the bundled SCTP section kept for the local peer, when admitted. */
+  readonly applicationMid?: string;
 }
 
 /** Select H.264 and reject unused sections without allowing an unbounded SDP parser input. */
-export function doorbellRtcOffer(value: unknown): DoorbellRtcOffer {
+export function doorbellRtcOffer(value: unknown, keepApplication = false): DoorbellRtcOffer {
   if (typeof value !== "string" || Buffer.byteLength(value) > 32768 || /[^\x09\x0a\x0d\x20-\x7e]/.test(value)) throw new DoorbellRtcError("offer", "offer_text");
   const lines = value.split(/\r?\n/).filter(Boolean);
   if (lines.length > 256 || lines.some(line => line.length > 8192) || lines[0] !== "v=0") throw new DoorbellRtcError("offer", "offer_text");
@@ -108,15 +111,24 @@ export function doorbellRtcOffer(value: unknown): DoorbellRtcOffer {
 
   // Choosing the permitted passive answer avoids the doorbell's DTLS mismatch.
   // Its unused SCTP section must stay rejected so RTP cannot later fail on SCTP.
+  // LOCAL EXPERIMENT (E10 data channel): an opted-in caller may keep a SCTP section that the
+  // offer already bundles with video, so it shares the video transport. Otherwise it stays rejected.
+  const applicationIndex = sections.findIndex(section => section[0]!.startsWith("m=application "));
+  const applicationMid = applicationIndex >= 0 ? mids[applicationIndex]![0]!.slice(6) : null;
+  const bundle = session.find(line => line.startsWith("a=group:BUNDLE "))?.split(" ").slice(1) ?? [];
+  const kept = keepApplication && applicationMid !== null && sections[applicationIndex]![0]!.split(" ")[1] !== "0"
+    && bundle.includes(mid) && bundle.includes(applicationMid) ? applicationMid : null;
+  const ordered = kept === null ? [video] : applicationIndex < index ? [sections[applicationIndex]!, video] : [video, sections[applicationIndex]!];
   const output = session.filter(line => !line.startsWith("a=group:BUNDLE "))
     .map(line => line === "a=setup:actpass" ? "a=setup:active" : line);
-  output.push(`a=group:BUNDLE ${mid}`);
+  output.push(`a=group:BUNDLE ${kept === null ? mid : applicationIndex < index ? `${kept} ${mid}` : `${mid} ${kept}`}`);
 
   // The local peer library constructs transports even for port-zero sections.
-  // Give it only video, then restore explicit rejections in the wire answer.
-  output.push(...video.map(line => line === "a=setup:actpass" ? "a=setup:active" : line));
+  // Give it only video (plus a kept SCTP section), then restore explicit rejections in the wire answer.
+  for (const section of ordered) output.push(...section.map(line => line === "a=setup:actpass" ? "a=setup:active" : line));
   return { sdp: output.join("\r\n") + "\r\n", mid, index, payloadType, parameters,
-    media: sections.map((section, i) => ({ line: section[0]!, mid: mids[i]![0]!.slice(6) })) };
+    media: sections.map((section, i) => ({ line: section[0]!, mid: mids[i]![0]!.slice(6) })),
+    ...(kept === null ? {} : { applicationMid: kept }) };
 }
 
 /** Restore rejected media in the original order without constructing local SCTP or audio transports. */
@@ -124,6 +136,7 @@ export function doorbellRtcAnswer(offer: DoorbellRtcOffer, value: string): strin
   if (Buffer.byteLength(value) > 32768) throw new DoorbellRtcError("peer");
   const lines = value.split(/\r?\n/).filter(Boolean);
   const start = lines.findIndex(line => line.startsWith("m="));
+  if (offer.applicationMid !== undefined) return e10DataAnswer(offer, lines, start);
   if (start < 0 || !lines[start]!.startsWith("m=video ") || lines.filter(line => line.startsWith("m=")).length !== 1
     || !lines.slice(start).includes(`a=mid:${offer.mid}`)) throw new DoorbellRtcError("peer");
   const output = lines.slice(0, start).filter(line => !line.startsWith("a=group:BUNDLE "));
@@ -131,6 +144,34 @@ export function doorbellRtcAnswer(offer: DoorbellRtcOffer, value: string): strin
   for (let i = 0; i < offer.media.length; i++) {
     const section = offer.media[i]!;
     if (i === offer.index) output.push(...lines.slice(start));
+    else output.push(section.line.replace(/^(m=\w+) \d+/, "$1 0"), "c=IN IP4 0.0.0.0", `a=mid:${section.mid}`, "a=inactive");
+  }
+  return output.join("\r\n") + "\r\n";
+}
+
+/** LOCAL EXPERIMENT (E10 data channel): answer video and the kept SCTP section, rejecting the rest in offer order. */
+function e10DataAnswer(offer: DoorbellRtcOffer, lines: readonly string[], start: number): string {
+  if (start < 0) throw new DoorbellRtcError("peer");
+  const sections: string[][] = [];
+  for (const line of lines.slice(start)) {
+    if (line.startsWith("m=")) sections.push([line]);
+    else sections.at(-1)!.push(line);
+  }
+  const byMid = new Map<string, string[]>();
+  for (const section of sections) {
+    const mid = section.filter(line => line.startsWith("a=mid:"));
+    if (mid.length !== 1 || byMid.has(mid[0]!.slice(6))) throw new DoorbellRtcError("peer");
+    byMid.set(mid[0]!.slice(6), section);
+  }
+  const video = byMid.get(offer.mid), application = byMid.get(offer.applicationMid!);
+  if (sections.length !== 2 || !video?.[0]!.startsWith("m=video ") || !application?.[0]!.startsWith("m=application ")) {
+    throw new DoorbellRtcError("peer");
+  }
+  const output = lines.slice(0, start).filter(line => !line.startsWith("a=group:BUNDLE "));
+  output.push(`a=group:BUNDLE ${offer.media.filter(section => section.mid === offer.mid || section.mid === offer.applicationMid).map(section => section.mid).join(" ")}`);
+  for (const section of offer.media) {
+    const answered = byMid.get(section.mid);
+    if (answered && (section.mid === offer.mid || section.mid === offer.applicationMid)) output.push(...answered);
     else output.push(section.line.replace(/^(m=\w+) \d+/, "$1 0"), "c=IN IP4 0.0.0.0", `a=mid:${section.mid}`, "a=inactive");
   }
   return output.join("\r\n") + "\r\n";

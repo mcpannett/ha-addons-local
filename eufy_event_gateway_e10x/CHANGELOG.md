@@ -2,6 +2,12 @@
 
 Experimental E10 build of eufy-mega-security (base 0.1.275).
 
+## 0.1.275.2 (4 Dec 2026)
+
+- **E10 data channel (experimental, default off).** `experimental_e10_data_channel` accepts the bundled data channel the E10 offers with each call (previously always rejected) and logs value-free `e10_data` lines: channel labels, message sizes, framing markers, command numbers and JSON key names. Channel errors or closes are logged only; they never end the video call. Diagnostic 10-second tests are unaffected.
+- **E10 live quality request (experimental, default -1 = none).** With the data channel on, `experimental_e10_live_quality` 0-4 sends one live-quality request per call after the first picture, using the recorder layout (cmd 2730) that other eufy cameras use. If the E10 announces no channel within 4 s, one local channel is opened for the request. E10 values are unconfirmed.
+- With both options at their defaults, behaviour is identical to 0.1.275.1.
+
 ## 0.1.275.1 (21 Nov 2026)
 
 - **Rebased on upstream 0.1.275** (from 0.1.259): picks up 16 upstream releases of fixes, including upstream's own E10 work (relay permission renewal, keepalive profile, keeping connected E10 video after a signalling hangup). Upstream still documents the E10 five-minute stop as unresolved, so the call rollover here is unchanged.

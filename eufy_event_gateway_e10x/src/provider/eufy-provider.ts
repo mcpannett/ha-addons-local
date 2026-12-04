@@ -131,6 +131,11 @@ const E10_ROUTE_LOG = process.env.EUFY_GATEWAY_EXPERIMENTAL_E10_ROUTE_LOG !== "f
 const E10_LAN_PROBE = process.env.EUFY_GATEWAY_EXPERIMENTAL_E10_LAN_PROBE === "true";
 /** Optional E10 LAN address for the probe when inventory has none. Only private IPv4 is used. */
 const E10_LAN_IP = (process.env.EUFY_GATEWAY_EXPERIMENTAL_E10_LAN_IP ?? "").trim() || null;
+/** LOCAL EXPERIMENT (E10 quality): accept the E10 data channel and log its value-free shape (default off). */
+const E10_DATA_CHANNEL = process.env.EUFY_GATEWAY_EXPERIMENTAL_E10_DATA_CHANNEL === "true";
+/** LOCAL EXPERIMENT (E10 quality): one live-quality request per call, 0-4; -1 or unset sends nothing. Needs E10_DATA_CHANNEL. */
+const E10_LIVE_QUALITY = ((value): number | null => Number.isInteger(value) && value >= 0 && value <= 4 ? value : null)(
+  Number(process.env.EUFY_GATEWAY_EXPERIMENTAL_E10_LIVE_QUALITY ?? "-1"));
 /** 0005: wait before each successive reconnect; the last repeats. Reset after a call starts. */
 const E10_RECONNECT_DELAYS_MS: readonly number[] = [5_000, 15_000, 30_000, 60_000, 120_000];
 const knownPushModels = new Set(GENERATED_CATALOGUE_DEVICES.flatMap(device => device.models));
@@ -2846,6 +2851,9 @@ export class EufyProvider implements CameraProvider, CaptchaProvider {
         // LOCAL EXPERIMENT (e10x7): see e10-route.ts. Both default to the previous behaviour except the value-free route log.
         ...(e10 && E10_NO_RELAY ? { e10NoRelay: true } : {}),
         ...(e10 && E10_ROUTE_LOG ? { onE10Route: (line: string) => logger.info("e10_route", line) } : {}),
+        // LOCAL EXPERIMENT (E10 quality): default off, see e10-data-channel.ts.
+        ...(e10 && !entry.diagnostic && E10_DATA_CHANNEL ? { e10DataChannel: true, e10LiveQuality: E10_LIVE_QUALITY,
+          onE10Data: (line: string) => logger.info("e10_data", line) } : {}),
         // LOCAL EXPERIMENT: default off, see nvr-rtc-session.ts.
         e10SignalTolerance: E10_SIGNAL_TOLERANCE, e10SignalVideoGraceMilliseconds: E10_SIGNAL_GRACE_MS,
         onE10Signal: (summary: string, tolerated: boolean, event?: string) => {
