@@ -26,7 +26,7 @@ import { e10IceServers, e10RouteLine, e10RouteSummary, type E10CandidateLike } f
 import { VideoParameterSetCache } from "./live-stream-manager.js";
 import { markSourceTime } from "./media-source-clock.js";
 import { installE10RelayLifetime } from "./e10-relay-lifetime.js";
-import { E10DataProbe } from "./e10-data-channel.js";
+import { E10DataProbe, e10DataCircuit, e10SdpShape } from "./e10-data-channel.js";
 import { installNvrIceTiming } from "./nvr-ice-timing.js";
 import { installNvrIceGathering } from "./nvr-ice-gathering.js";
 import { NvrPowerError, type NvrCameraPower } from "../provider/nvr-power-trial.js";
@@ -387,6 +387,8 @@ export class NvrRtcSession {
 
   /** LOCAL EXPERIMENT (E10 quality): present only when opted in and the offer bundles SCTP. */
   #e10Data: E10DataProbe | null = null;
+  #e10DataVideo = false;
+  #e10DataPeerWatch: (() => void) | null = null;
 
   #e10DataLog(line: string): void {
     try { this.options.onE10Data?.(line); } catch { /* diagnostics only */ }
@@ -1048,7 +1050,17 @@ export class NvrRtcSession {
     }
     if (this.#closing) return this.#closing;
     this.#livePending?.reject(new NvrLiveControlError("outcome_unknown", "dispatch"));
-    this.#e10Data?.stop(); this.#e10Data = null;
+    if (this.#e10Data) {
+      if (!this.#e10DataVideo) {
+        try {
+          const ice = this.#peer?.iceTransports[0]?.connection, dtls = this.#peer?.dtlsTransports[0];
+          const pair = ice?.nominated;
+          this.#e10DataLog(`event=call_end_without_video ice=${ice?.state ?? "none"} dtls=${dtls?.state ?? "none"} nominated=${pair ? 1 : 0} ice_requests=${pair?.requestsSent ?? 0} ice_responses=${pair?.responsesReceived ?? 0} remote_candidates=${this.#candidateCount} local_candidates=${this.#sentCandidates.size}`);
+        } catch { /* diagnostics only */ }
+        if (e10DataCircuit.trip()) this.#e10DataLog("event=fallback_on reason=call_ended_before_video note=data_channel_off_until_restart");
+      }
+      this.#e10Data.stop(); this.#e10Data = null;
+    }
     this.#retired = true;
     if (this.#modeObserved) {
       this.#modeObserved = false;
@@ -1325,10 +1337,14 @@ export class NvrRtcSession {
       let offer: ReturnType<typeof nvrOffer>;
       if (this.options.e10RtpTrial) {
         try {
-          offer = this.#e10Offer = doorbellRtcOffer(data.value, this.options.e10DataChannel === true);
-          if (this.options.e10DataChannel === true) {
+          const useData = this.options.e10DataChannel === true && !e10DataCircuit.tripped;
+          offer = this.#e10Offer = doorbellRtcOffer(data.value, useData);
+          if (this.options.e10DataChannel === true && !useData) this.#e10DataLog("event=skipped reason=fallback_after_failed_call");
+          if (useData) {
             const sctp = this.#e10Offer.media.some(section => section.line.startsWith("m=application "));
             this.#e10DataLog(`event=offer sections=${this.#e10Offer.media.map(section => section.line.split(" ")[0]!.slice(2)).join(",")} sctp_offered=${sctp} sctp_kept=${this.#e10Offer.applicationMid !== undefined}`);
+            try { this.#e10DataLog(`event=offer_shape ${e10SdpShape(String(data.value))}`); } catch { /* diagnostics only */ }
+            try { this.#e10DataLog(`event=local_offer_shape ${e10SdpShape(this.#e10Offer.sdp)}`); } catch { /* diagnostics only */ }
             if (this.#e10Offer.applicationMid !== undefined) {
               this.#e10Data = new E10DataProbe({ administrator: this.options.administrator, quality: this.options.e10LiveQuality ?? null,
                 log: line => this.#e10DataLog(line) });
@@ -1375,6 +1391,18 @@ export class NvrRtcSession {
         else this.#attach(channel);
       });
       if (this.#e10Offer) this.#receiveE10Video(peer, this.#e10Offer);
+      if (this.#e10Data) {
+        const started = performance.now();
+        const at = (): number => Math.round(performance.now() - started);
+        peer.iceConnectionStateChange.subscribe(state => this.#e10DataLog(`event=peer_ice state=${state} ms=${at()}`));
+        peer.connectionStateChange.subscribe(state => this.#e10DataLog(`event=peer_connection state=${state} ms=${at()}`));
+        this.#e10DataPeerWatch = () => {
+          for (const [index, dtls] of peer.dtlsTransports.entries()) {
+            dtls.onStateChange.subscribe(state => this.#e10DataLog(`event=peer_dtls index=${index} state=${state} ms=${at()}`));
+          }
+          this.#e10DataLog(`event=peer_transports dtls=${peer.dtlsTransports.length} ice=${peer.iceTransports.length} sctp=${peer.sctpTransport ? 1 : 0}`);
+        };
+      }
       await this.#step("peer_setup", () => {
         if (!this.#e10Offer) for (const label of ["WebrtcDataChannel", "audio", "idr", "video", "notify", "download"]) this.#attach(peer.createDataChannel(label));
         // The RTP-only peer has no SCTP-created ICE transport at this point.
@@ -1385,13 +1413,19 @@ export class NvrRtcSession {
         }
       });
       await this.#step("remote_description", () => peer.setRemoteDescription(new RTCSessionDescription(offer.sdp, "offer"))); this.#guard();
+      try { this.#e10DataPeerWatch?.(); } catch { /* diagnostics only */ }
+      this.#e10DataPeerWatch = null;
       if (this.#e10Offer) await this.#step("peer_setup", () => installE10RelayLifetime(peer, this.#negotiation.signal));
       this.#offerApplied = true;
       for (const candidate of this.#pendingCandidates.splice(0)) await this.#candidate(candidate);
       const answer = await this.#step("create_answer", () => peer.createAnswer()); this.#guard();
       await this.#step("local_description", () => peer.setLocalDescription(answer)); this.#guard();
       widenNvrReceiveBuffers(peer);
-      await this.#step("send_answer", () => { this.#action("info", { sdp: this.#e10Offer ? doorbellRtcAnswer(this.#e10Offer, peer.localDescription!.sdp) : peer.localDescription!.sdp }); this.#markTiming("answerSent"); this.#answerSent = true; this.#flushLocal(); });
+      await this.#step("send_answer", () => {
+        const wire = this.#e10Offer ? doorbellRtcAnswer(this.#e10Offer, peer.localDescription!.sdp) : peer.localDescription!.sdp;
+        if (this.#e10Data) { try { this.#e10DataLog(`event=answer_shape ${e10SdpShape(wire)}`); } catch { /* diagnostics only */ } }
+        this.#action("info", { sdp: wire }); this.#markTiming("answerSent"); this.#answerSent = true; this.#flushLocal();
+      });
     }
   }
 
@@ -1441,6 +1475,7 @@ export class NvrRtcSession {
             output = this.#cache.startup;
             this.#e10NeedRandomAccess = false; this.#bootstrapped = true; this.#codec = "h264";
             this.#markTiming("firstVideo");
+            this.#e10DataVideo = true;
             this.#e10Data?.firstVideo(() => this.#retired || !this.#peer ? null : this.#peer.createDataChannel("WebrtcDataChannel"));
           }
           if (!this.output.write(output)) throw new NvrTrialError("video");

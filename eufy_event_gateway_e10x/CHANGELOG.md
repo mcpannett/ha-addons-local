@@ -2,6 +2,12 @@
 
 Experimental E10 build of eufy-mega-security (base 0.1.275).
 
+## 0.1.275.3 (4 Dec 2026)
+
+- E10 data channel: value-free diagnostics of the offer, local offer and answer layout (attribute names, setup roles, candidate counts only) and of the peer's ICE, DTLS and connection states.
+- Automatic fallback: the first data-channel call that ends before any picture turns the data channel off until the add-on restarts, so normal video resumes on the next call (`e10_data event=fallback_on`).
+- With the options at their defaults, behaviour is identical to 0.1.275.1.
+
 ## 0.1.275.2 (4 Dec 2026)
 
 - **E10 data channel (experimental, default off).** `experimental_e10_data_channel` accepts the bundled data channel the E10 offers with each call (previously always rejected) and logs value-free `e10_data` lines: channel labels, message sizes, framing markers, command numbers and JSON key names. Channel errors or closes are logged only; they never end the video call. Diagnostic 10-second tests are unaffected.

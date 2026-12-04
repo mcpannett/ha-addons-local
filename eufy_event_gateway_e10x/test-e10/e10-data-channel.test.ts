@@ -114,3 +114,24 @@ test("shape lines carry no values", () => {
   assert.match(e10DataShape(nvrHeartbeat()), /xzyh_at=20 xzyh_cmd=1139/);
   assert.equal(e10DataShape(Buffer.from([1, 2, 3])), "kind=binary bytes=3 head=...");
 });
+
+import { e10SdpShape, e10DataCircuit } from "../src/stream/e10-data-channel.ts";
+
+test("SDP shape carries names, roles and counts only", () => {
+  const sdp = ["v=0", "o=- 1 2 IN IP4 10.1.2.3", "a=group:BUNDLE 0 1", "a=ice-ufrag:SECRETUFRAG", "m=video 40000 UDP/TLS/RTP/SAVPF 96", "c=IN IP4 192.168.1.186",
+    "a=mid:0", "a=setup:actpass", "a=ice-pwd:SECRETPASSWORDSECRETPASSWORD", "a=fingerprint:sha-256 AA:BB", "a=candidate:1 1 udp 1 192.168.1.186 40000 typ host",
+    "m=application 0 UDP/DTLS/SCTP webrtc-datachannel", "a=mid:1", "a=sctp-port:5000"].join("\r\n");
+  const shape = e10SdpShape(sdp);
+  for (const secret of ["SECRET", "192.168", "10.1.2.3", "AA:BB", "40000"]) assert.ok(!shape.includes(secret), `${secret} leaked: ${shape}`);
+  assert.match(shape, /session_attrs=group,ice-ufrag bundle=0\+1/);
+  assert.match(shape, /\[video port0=false proto=UDP\/TLS\/RTP\/SAVPF mid=0 setup=actpass candidates=1 attrs=candidate,fingerprint,ice-pwd,mid,setup\]/);
+  assert.match(shape, /\[application port0=true proto=UDP\/DTLS\/SCTP mid=1 setup=none candidates=0 attrs=mid,sctp-port\]/);
+});
+
+test("fallback trips once and stays tripped", () => {
+  assert.equal(e10DataCircuit.tripped, false);
+  assert.equal(e10DataCircuit.trip(), true);
+  assert.equal(e10DataCircuit.trip(), false);
+  assert.equal(e10DataCircuit.tripped, true);
+  e10DataCircuit.tripped = false;
+});

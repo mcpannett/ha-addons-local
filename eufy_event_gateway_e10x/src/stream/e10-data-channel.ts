@@ -155,3 +155,40 @@ export class E10DataProbe {
     this.#channels.clear();
   }
 }
+
+const SAFE_ATTRIBUTE = /^[a-z][a-z0-9-]{0,40}$/;
+
+/**
+ * Value-free SDP layout: per section the media kind, whether the port is zero, the mid,
+ * the DTLS setup role, the candidate count and the sorted attribute NAMES only.
+ * No ufrag, password, fingerprint, address, port number or codec parameter is included.
+ */
+export function e10SdpShape(sdp: string): string {
+  const sections: string[][] = [[]];
+  for (const line of sdp.split(/\r?\n/).filter(Boolean)) {
+    if (line.startsWith("m=")) sections.push([line]); else sections.at(-1)!.push(line);
+  }
+  const names = (lines: string[]) => [...new Set(lines.filter(l => l.startsWith("a=")).map(l => l.slice(2).split(/[:\s]/)[0]!)
+    .filter(name => SAFE_ATTRIBUTE.test(name)))].sort();
+  const session = sections[0]!;
+  const bundle = session.find(l => l.startsWith("a=group:BUNDLE "))?.split(" ").slice(1) ?? [];
+  const mid = (lines: string[]) => lines.find(l => l.startsWith("a=mid:"))?.slice(6) ?? "none";
+  const safeMid = (value: string) => /^[A-Za-z0-9_-]{1,32}$/.test(value) ? value : "other";
+  const parts = [`session_attrs=${names(session).join(",") || "none"} bundle=${bundle.map(safeMid).join("+") || "none"}`];
+  for (const section of sections.slice(1)) {
+    const head = section[0]!.split(" ");
+    const setup = section.find(l => l.startsWith("a=setup:"))?.slice(8);
+    const proto = /^[A-Z/]{3,24}$/.test(head[2] ?? "") ? head[2] : "other";
+    parts.push(`[${head[0]!.slice(2)} port0=${head[1] === "0"} proto=${proto} mid=${safeMid(mid(section))} setup=${setup && /^(actpass|active|passive|holdconn)$/.test(setup) ? setup : "none"} candidates=${section.filter(l => l.startsWith("a=candidate:")).length} attrs=${names(section).join(",") || "none"}]`);
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Process-wide fallback: the first data-channel call that ends before any picture switches the
+ * experiment off until the add-on restarts, so ordinary video resumes on the next call.
+ */
+export const e10DataCircuit = {
+  tripped: false,
+  trip(): boolean { const first = !this.tripped; this.tripped = true; return first; },
+};
