@@ -2,6 +2,11 @@
 
 Experimental E10 build of eufy-mega-security (base 0.1.275).
 
+## 0.1.275.4 (4 Dec 2026)
+
+- E10 data channel: also accept the bundled audio section receive-only (audio is discarded), matching the app's answer. Live test of 0.1.275.3 showed the E10 offers audio first with all its candidates there and never starts connectivity checks when the data channel is accepted but audio is declined.
+- Remote candidate index follows the video section's position in the local description.
+
 ## 0.1.275.3 (4 Dec 2026)
 
 - E10 data channel: value-free diagnostics of the offer, local offer and answer layout (attribute names, setup roles, candidate counts only) and of the peer's ICE, DTLS and connection states.

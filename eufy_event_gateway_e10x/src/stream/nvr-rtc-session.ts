@@ -479,9 +479,13 @@ export class NvrRtcSession {
 
   constructor(private options: NvrRtcOptions, private readonly dependencies: NvrRtcDependencies = {
     socket: (url, protocols, settings) => new WebSocket(url, protocols, settings),
-    peer: (servers, offer) => new RTCPeerConnection({ iceServers: servers, ...(offer ? { codecs: { audio: [], video: [
-      new RTCRtpCodecParameters({ mimeType: "video/H264", clockRate: 90000, payloadType: offer.payloadType, parameters: offer.parameters }),
-    ] } } : {}) }),
+    peer: (servers, offer) => new RTCPeerConnection({ iceServers: servers, ...(offer ? { codecs: {
+      audio: offer.audioCodec ? [new RTCRtpCodecParameters({ mimeType: `audio/${offer.audioCodec.name}`, clockRate: offer.audioCodec.clockRate,
+        channels: offer.audioCodec.channels, payloadType: offer.audioCodec.payloadType,
+        ...(offer.audioCodec.parameters ? { parameters: offer.audioCodec.parameters } : {}) })] : [],
+      video: [
+        new RTCRtpCodecParameters({ mimeType: "video/H264", clockRate: 90000, payloadType: offer.payloadType, parameters: offer.parameters }),
+      ] } } : {}) }),
   }) {
     if (!["security-smart.eufylife.com", "security-smart-eu.eufylife.com", "security-smart-ie.eufylife.com"].includes(options.context.host)) throw new NvrTrialError("admission");
     this.#maximumLifetimeMilliseconds = options.maximumLifetimeMilliseconds === null ? null
@@ -1449,6 +1453,8 @@ export class NvrRtcSession {
   #receiveE10Video(peer: RTCPeerConnection, offer: DoorbellRtcOffer): void {
     peer.onTrack.subscribe(track => {
       if (this.#retired) return;
+      // LOCAL EXPERIMENT (E10 data channel): audio accepted only to match the app's answer is discarded.
+      if (track.kind === "audio" && offer.audioMid !== undefined) return;
       if (track.kind !== "video" || this.#e10Ssrc !== null || track.codec?.payloadType !== offer.payloadType) {
         this.#fail("video"); return;
       }
@@ -1506,7 +1512,7 @@ export class NvrRtcSession {
   }
 
   async #candidate(candidate: string): Promise<void> {
-    await this.#step("remote_candidate", () => this.#peer!.addIceCandidate(new RTCIceCandidate({ candidate, sdpMid: this.#mid, sdpMLineIndex: 0 }))); this.#guard();
+    await this.#step("remote_candidate", () => this.#peer!.addIceCandidate(new RTCIceCandidate({ candidate, sdpMid: this.#mid, sdpMLineIndex: this.#e10Offer?.localVideoIndex ?? 0 }))); this.#guard();
   }
 
   #attach(channel: RTCDataChannel): void {

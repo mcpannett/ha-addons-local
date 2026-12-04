@@ -44,6 +44,13 @@ export interface DoorbellRtcOffer {
 
   /** LOCAL EXPERIMENT (E10 data channel): the bundled SCTP section kept for the local peer, when admitted. */
   readonly applicationMid?: string;
+
+  /** LOCAL EXPERIMENT (E10 data channel): a bundled audio section accepted receive-only with the SCTP section. */
+  readonly audioMid?: string;
+  readonly audioCodec?: E10AudioCodec;
+
+  /** Position of the video section in the local peer's description (0 unless other sections were kept before it). */
+  readonly localVideoIndex?: number;
 }
 
 /** Select H.264 and reject unused sections without allowing an unbounded SDP parser input. */
@@ -118,17 +125,55 @@ export function doorbellRtcOffer(value: unknown, keepApplication = false): Doorb
   const bundle = session.find(line => line.startsWith("a=group:BUNDLE "))?.split(" ").slice(1) ?? [];
   const kept = keepApplication && applicationMid !== null && sections[applicationIndex]![0]!.split(" ")[1] !== "0"
     && bundle.includes(mid) && bundle.includes(applicationMid) ? applicationMid : null;
-  const ordered = kept === null ? [video] : applicationIndex < index ? [sections[applicationIndex]!, video] : [video, sections[applicationIndex]!];
+
+  // With the data channel kept, also accept a bundled audio section the way the app does (receive only; the
+  // gateway discards the audio). The E10 offers audio first and carries its ICE candidates there.
+  const audioIndex = sections.findIndex(section => section[0]!.startsWith("m=audio "));
+  const audioMid = audioIndex >= 0 ? mids[audioIndex]![0]!.slice(6) : null;
+  const audioCodec = kept !== null && audioMid !== null && bundle.includes(audioMid) && sections[audioIndex]![0]!.split(" ")[1] !== "0"
+    ? e10AudioCodec(sections[audioIndex]!) : null;
+  const keptIndices = new Set([index, ...(kept === null ? [] : [applicationIndex]), ...(audioCodec ? [audioIndex] : [])]);
+  const ordered = sections.filter((_, i) => keptIndices.has(i));
   const output = session.filter(line => !line.startsWith("a=group:BUNDLE "))
     .map(line => line === "a=setup:actpass" ? "a=setup:active" : line);
-  output.push(`a=group:BUNDLE ${kept === null ? mid : applicationIndex < index ? `${kept} ${mid}` : `${mid} ${kept}`}`);
+  output.push(`a=group:BUNDLE ${sections.map((_, i) => i).filter(i => keptIndices.has(i)).map(i => mids[i]![0]!.slice(6)).join(" ")}`);
 
   // The local peer library constructs transports even for port-zero sections.
-  // Give it only video (plus a kept SCTP section), then restore explicit rejections in the wire answer.
-  for (const section of ordered) output.push(...section.map(line => line === "a=setup:actpass" ? "a=setup:active" : line));
+  // Give it only video (plus kept SCTP and audio sections), then restore explicit rejections in the wire answer.
+  for (const section of ordered) {
+    const isAudio = section === sections[audioIndex];
+    output.push(...section
+      .filter(line => !isAudio || !line.startsWith("a=candidate:"))
+      .map(line => line === "a=setup:actpass" ? "a=setup:active" : isAudio && line === "a=sendrecv" ? "a=sendonly" : line));
+  }
   return { sdp: output.join("\r\n") + "\r\n", mid, index, payloadType, parameters,
     media: sections.map((section, i) => ({ line: section[0]!, mid: mids[i]![0]!.slice(6) })),
-    ...(kept === null ? {} : { applicationMid: kept }) };
+    ...(kept === null ? {} : { applicationMid: kept }),
+    ...(audioCodec && audioMid ? { audioMid, audioCodec } : {}),
+    localVideoIndex: sections.map((_, i) => i).filter(i => keptIndices.has(i)).indexOf(index) };
+}
+
+/** The first plain audio codec of a section, for a receive-only local transceiver. */
+function e10AudioCodec(section: readonly string[]): E10AudioCodec | null {
+  const payloads = section[0]!.split(" ").slice(3).map(Number);
+  for (const line of section) {
+    const match = /^a=rtpmap:(\d{1,3}) ([A-Za-z0-9-]{1,32})\/(\d{4,6})(?:\/(\d))?$/.exec(line);
+    if (!match || !payloads.includes(Number(match[1]))) continue;
+    const fmtp = section.find(candidate => candidate.startsWith(`a=fmtp:${match[1]} `));
+    const parameters = fmtp ? fmtp.slice(fmtp.indexOf(" ") + 1) : undefined;
+    if (parameters !== undefined && (parameters.length > 256 || !/^[A-Za-z0-9+/=;., -]*$/.test(parameters))) continue;
+    return { payloadType: Number(match[1]), name: match[2]!, clockRate: Number(match[3]), channels: match[4] ? Number(match[4]) : 1, ...(parameters ? { parameters } : {}) };
+  }
+  return null;
+}
+
+/** LOCAL EXPERIMENT (E10 data channel): audio codec accepted receive-only alongside the kept SCTP section. */
+export interface E10AudioCodec {
+  readonly payloadType: number;
+  readonly name: string;
+  readonly clockRate: number;
+  readonly channels: number;
+  readonly parameters?: string;
 }
 
 /** Restore rejected media in the original order without constructing local SCTP or audio transports. */
@@ -164,14 +209,17 @@ function e10DataAnswer(offer: DoorbellRtcOffer, lines: readonly string[], start:
     byMid.set(mid[0]!.slice(6), section);
   }
   const video = byMid.get(offer.mid), application = byMid.get(offer.applicationMid!);
-  if (sections.length !== 2 || !video?.[0]!.startsWith("m=video ") || !application?.[0]!.startsWith("m=application ")) {
+  const audio = offer.audioMid === undefined ? undefined : byMid.get(offer.audioMid);
+  const accepted = new Set([offer.mid, offer.applicationMid!, ...(offer.audioMid === undefined ? [] : [offer.audioMid])]);
+  if (sections.length !== accepted.size || !video?.[0]!.startsWith("m=video ") || !application?.[0]!.startsWith("m=application ")
+    || offer.audioMid !== undefined && !audio?.[0]!.startsWith("m=audio ")) {
     throw new DoorbellRtcError("peer");
   }
   const output = lines.slice(0, start).filter(line => !line.startsWith("a=group:BUNDLE "));
-  output.push(`a=group:BUNDLE ${offer.media.filter(section => section.mid === offer.mid || section.mid === offer.applicationMid).map(section => section.mid).join(" ")}`);
+  output.push(`a=group:BUNDLE ${offer.media.filter(section => accepted.has(section.mid)).map(section => section.mid).join(" ")}`);
   for (const section of offer.media) {
     const answered = byMid.get(section.mid);
-    if (answered && (section.mid === offer.mid || section.mid === offer.applicationMid)) output.push(...answered);
+    if (answered && accepted.has(section.mid)) output.push(...answered);
     else output.push(section.line.replace(/^(m=\w+) \d+/, "$1 0"), "c=IN IP4 0.0.0.0", `a=mid:${section.mid}`, "a=inactive");
   }
   return output.join("\r\n") + "\r\n";
